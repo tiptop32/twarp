@@ -12,6 +12,7 @@ import (
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
 	"github.com/tiptop32/twarp/internal/state"
+	"github.com/tiptop32/twarp/internal/sysexec"
 )
 
 func TestGatewayOnlyCIDREditsRefreshRoutesOutsideStateLock(t *testing.T) {
@@ -25,7 +26,8 @@ func TestGatewayOnlyCIDREditsRefreshRoutesOutsideStateLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...), 0o600); err != nil {
+	data = append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(base, "out", "rules"), 0o755); err != nil {
@@ -66,17 +68,43 @@ func TestGatewayOnlyCIDREditsRefreshRoutesOutsideStateLock(t *testing.T) {
 	t.Cleanup(func() { cancel(); _ = server.Close(); <-done })
 	ctx, timeout := context.WithTimeout(ctx, 2*time.Second)
 	defer timeout()
+	runner := &sysexec.Fake{}
+	for _, extra := range []string{"100.64.20.1 link#4 UH utun4\n", "", ""} {
+		runner.Expect = append(runner.Expect,
+			sysexec.ExpectedCall{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#4 UGSc utun4\n" + extra + "Internet6:\ndefault link#4 UGSc utun4\n")}},
+			sysexec.ExpectedCall{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n inet 192.0.2.2\n")}})
+	}
+	service.deps.Runner = runner
+	if _, err := service.AddGatewayCIDR(ctx, AddGatewayRequest{CIDR: "100.64.20.1"}); err == nil || !strings.Contains(err.Error(), "on utun4") {
+		t.Fatalf("conflict: %v", err)
+	}
+	if entries, err := service.ListGatewayCIDRs(ctx); err != nil || len(entries) != 0 {
+		t.Fatalf("conflict persisted: %v %v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "out", "rules", "gateway-ip.json")); !os.IsNotExist(err) {
+		t.Fatalf("rule-set changed: %v", err)
+	}
 	if added, err := service.AddGatewayCIDR(ctx, AddGatewayRequest{CIDR: "100.64.20.1"}); err != nil || !added.SingBoxRunning {
 		t.Fatalf("adding a route without secrets must observe the running gateway: %+v, %v", added, err)
 	}
 	if got := <-observed; len(got) != 1 || got[0].String() != "100.64.20.1/32" {
 		t.Fatalf("apply did not see the added route: %v", got)
 	}
+	unresolved := strings.Replace(string(data), "100.64.0.10", "offline.example", 1)
+	if err := os.WriteFile(path, []byte(unresolved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AddGatewayCIDR(ctx, AddGatewayRequest{CIDR: "100.64.21.1"}); err == nil || !strings.Contains(err.Error(), "offline.example") {
+		t.Fatalf("add without DNS: %v", err)
+	}
 	if _, err := service.RemoveGatewayCIDR(ctx, "100.64.20.1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := <-observed; len(got) != 0 {
 		t.Fatalf("apply retained a removed route: %v", got)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := service.AddGatewayCIDR(ctx, AddGatewayRequest{CIDR: "100.64.21.1"}); err == nil || !strings.Contains(err.Error(), "state saved but gateway routes were not refreshed") {
 		t.Fatalf("failed refresh must report the persisted state: %v", err)

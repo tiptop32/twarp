@@ -328,6 +328,30 @@ func TestTUIRootActionsUseSudoWithSameBinary(t *testing.T) {
 	}
 }
 
+func TestSelectiveRouteLossStillAllowsStop(t *testing.T) {
+	backend := dashboardBackend()
+	backend.routes.GatewayOnly = true
+	backend.status.ServiceRunning = true
+	model := initModel(t, backend)
+	backend.status.TunnelActive = false
+	backend.status.Checks = []app.Check{{Level: app.LevelFail, Name: "tunnel", Detail: "192.0.2.7/32 on utun4"}}
+	model = send(t, model, statusTickMsg{})
+	if view := plainView(model); !strings.Contains(view, "192.0.2.7/32 on utun4") {
+		t.Fatal(view)
+	}
+	model = send(t, model, key("s"))
+	model = send(t, model, key("y"))
+	if view := plainView(model); !strings.Contains(view, "down via twarpd") {
+		t.Fatal(view)
+	}
+	backend.status.Checks = nil
+	backend.status.TunnelActive = true
+	model = send(t, model, statusTickMsg{})
+	if view := plainView(model); strings.Contains(view, "192.0.2.7/32 on utun4") || !strings.Contains(view, "Running") {
+		t.Fatal(view)
+	}
+}
+
 func TestTUIRootActionsGoThroughDaemon(t *testing.T) {
 	backend := dashboardBackend()
 	model := initModel(t, backend)

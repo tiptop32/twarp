@@ -10,15 +10,77 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
+	"github.com/tiptop32/twarp/internal/launchd"
 	"github.com/tiptop32/twarp/internal/socksprobe"
 	"github.com/tiptop32/twarp/internal/sysexec"
 )
+
+type statusFS struct {
+	*cliFakeFS
+	out string
+}
+
+func (fs statusFS) ReadFile(path string) ([]byte, error) {
+	if path == launchd.SingBoxPlistPath {
+		return launchd.SingBoxPlist(config.Paths{Out: fs.out, SingBox: "/test/sing-box"})
+	}
+	return fs.cliFakeFS.ReadFile(path)
+}
+
+func TestStatusDetectsInstalledSelectiveModeWithFullYAML(t *testing.T) {
+	fixture := newStatusFixture(t, http.StatusOK)
+	fixture.deps.FS = statusFS{&cliFakeFS{stats: map[string]error{launchd.GeoPlistPath: os.ErrNotExist}}, fixture.out}
+	fixture.runner.Expect = []sysexec.ExpectedCall{{Call: printCall, Response: sysexec.Response{Output: []byte("state = running\n")}}}
+	out, _, code := runCLIForTest([]string{"status"}, fixture.deps)
+	if code != 1 || !strings.Contains(out, "mode differs") || !strings.Contains(out, "OK   service:") {
+		t.Fatalf("status: %d %s", code, out)
+	}
+}
+
+func TestStatusForeignHostRouteWithWorkingDNS(t *testing.T) {
+	fixture := newStatusFixture(t, http.StatusOK)
+	path := filepath.Join(fixture.home, "twarp.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.deps.FS = statusFS{&cliFakeFS{stats: map[string]error{launchd.GeoPlistPath: os.ErrNotExist}}, fixture.out}
+	fixture.runner.Expect = []sysexec.ExpectedCall{
+		{Call: printCall, Response: sysexec.Response{Output: []byte("state = running\n")}},
+		{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#1 UGSc en0\n172.20/30 link#9 UGSc utun9\n100.127/16 link#9 UGSc utun9\n100.64.10/24 link#9 UGSc utun9\n100.64.10.7 link#4 UH utun4\nInternet6:\nfdfe:dcba:9877:1::/64 link#9 UGSc utun9\n")}},
+		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun9: flags=8051\n inet 172.20.0.1\n inet6 fdfe:dcba:9877::1 prefixlen 126\n")}},
+		{Call: sysexec.Call{Name: "scutil", Args: []string{"--dns"}}, Response: sysexec.Response{Output: []byte("DNS configuration\nresolver #1\n domain : intra.example\n nameserver[0] : 172.20.0.2\n")}},
+	}
+	calls := slices.Clone(fixture.runner.Expect)
+	out, _, code := runCLIForTest([]string{"status"}, fixture.deps)
+	if code != 1 || !strings.Contains(out, "100.64.10.7/32 on utun4") || !strings.Contains(out, "OK   gateway DNS:") {
+		t.Fatalf("status %d: %s", code, out)
+	}
+	if err := os.Remove(filepath.Join(fixture.home, "gateway-ips.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fixture.out, "rules"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture.out, "rules", "gateway-ip.json"), []byte(`{"version":2,"rules":[{"ip_cidr":["100.64.10.0/24"]}]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fixture.deps.Runner = &sysexec.Fake{Expect: calls}
+	out, _, code = runCLIForTest([]string{"status"}, fixture.deps)
+	if code != 1 || !strings.Contains(out, "saved gateway CIDRs differ") {
+		t.Fatalf("unapplied removal: %d %s", code, out)
+	}
+}
 
 func TestRunStatusReportsAllChecksOK(t *testing.T) {
 	for _, euid := range []int{501, 0} {

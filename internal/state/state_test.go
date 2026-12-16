@@ -18,6 +18,34 @@ import (
 	"time"
 )
 
+func TestConflictCannotBeForcedOrBlockRemoval(t *testing.T) {
+	opts := testOptions(t.TempDir(), nil, nil, nil)
+	ctx := t.Context()
+	if _, err := New(opts).Add(ctx, "cli", "100.64.7.1", "", false); err != nil {
+		t.Fatal(err)
+	}
+	conflict := errors.New("foreign route")
+	opts.BeforeAdd = func(_ context.Context, p []netip.Prefix, _ netip.Addr) error {
+		if len(p) == 2 && p[0].String() == "100.64.7.1/32" && p[1].String() == "100.64.7.2/32" {
+			return conflict
+		}
+		return nil
+	}
+	store := New(opts)
+	if result, err := store.Add(ctx, "cli", "100.64.7.1", "", false); err != nil || result.Status != AddStatusAlreadyPresent {
+		t.Fatalf("duplicate: %+v %v", result, err)
+	}
+	if _, err := store.Add(ctx, "cli", "100.64.7.2", "", true); !errors.Is(err, conflict) {
+		t.Fatalf("forced conflict: %v", err)
+	}
+	if _, err := store.Remove(ctx, "cli", "100.64.7.1"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := store.List(); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected persisted entries: %v %v", entries, err)
+	}
+}
+
 func TestStoreAddRemoveList(t *testing.T) {
 	t.Parallel()
 

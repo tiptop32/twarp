@@ -35,11 +35,9 @@ func TestGatewayIPAddPersistsAndRenders(t *testing.T) {
 		GatewaySocks:  netip.MustParseAddr("192.0.2.10"),
 		OnChange:      render.OnChangeWriter(rulesDir),
 	})
-	client := connectTestClient(ctx, t, NewServer(app.NewGateway(store, app.ActorMCP, nil, ""), Info{
-		AllowedRanges: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
-		Installed:     func() bool { return true },
-		Version:       "test",
-	}))
+	client := connectTestClient(ctx, t, NewServer(func() (*app.Gateway, error) {
+		return app.NewGateway(store, app.ActorMCP, []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}, rulesDir), nil
+	}, "test"))
 
 	result, err := client.CallTool(ctx, &sdk.CallToolParams{
 		Name: "gateway_ip_add",
@@ -246,11 +244,15 @@ func newTestSession(t *testing.T, installed bool) *sdk.ClientSession {
 		AllowedRanges: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
 		GatewaySocks:  netip.MustParseAddr("192.0.2.10"),
 	})
-	return connectTestClient(context.Background(), t, NewServer(app.NewGateway(store, app.ActorMCP, nil, ""), Info{
-		AllowedRanges: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
-		Installed:     func() bool { return installed },
-		Version:       "test",
-	}))
+	rulesDir := filepath.Join(base, "rules")
+	if installed {
+		if err := os.Mkdir(rulesDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return connectTestClient(context.Background(), t, NewServer(func() (*app.Gateway, error) {
+		return app.NewGateway(store, app.ActorMCP, []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}, rulesDir), nil
+	}, "test"))
 }
 
 func toolText(result *sdk.CallToolResult) string {

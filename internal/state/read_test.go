@@ -11,6 +11,26 @@ import (
 	"time"
 )
 
+func TestFirstUpdateLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway-ips.lock")
+	release, err := LockForUpdate(path, os.Getuid(), os.Getgid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock: %v, %v", info, err)
+	}
+	if err := os.Symlink(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	if release, err := LockForUpdate(path+".link", os.Getuid(), os.Getgid()); err == nil {
+		release()
+		t.Fatal("followed symlink instead of refusing the lock")
+	}
+}
+
 func TestReadPrefixesWithoutLockDoesNotCreateFiles(t *testing.T) {
 	t.Parallel()
 

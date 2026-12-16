@@ -10,12 +10,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/geo"
 	"github.com/tiptop32/twarp/internal/launchd"
+	"github.com/tiptop32/twarp/internal/render"
 	"github.com/tiptop32/twarp/internal/singbox"
 	"github.com/tiptop32/twarp/internal/socksprobe"
 	"github.com/tiptop32/twarp/internal/state"
@@ -62,6 +64,7 @@ type Status struct {
 	SingBoxVersion string
 	SingBoxRunning bool
 
+	ServiceRunning  bool // launchd, independent of Clash and route health
 	TunnelActive    bool
 	TunnelInterface string
 	TunnelAddr      string
@@ -126,8 +129,17 @@ func (s *Service) Status(ctx context.Context, options StatusOptions) Status {
 	live := s.liveGateway(ctx, paths)
 	s.checkGateway(ctx, &status, cfg, live, gatewayCredentials(secrets), options.Network)
 	checkLive(&status, live)
-	s.checkTunnel(ctx, &status, cfg)
-	checkGatewayCIDRs(&status, paths)
+	prefixes, readErr := state.ReadPrefixes(paths.GatewayIPsFile(), paths.LockFile())
+	_, selective, modeErr := s.installedMode()
+	switch {
+	case modeErr != nil:
+		status.add(LevelFail, "tunnel", modeErr.Error())
+	case cfg.GatewayOnly || selective:
+		s.checkSelective(ctx, &status, cfg, live, paths, selective, prefixes, readErr)
+	default:
+		s.checkTunnel(ctx, &status)
+	}
+	checkGatewayCIDRs(&status, prefixes, readErr)
 	if !cfg.GatewayOnly {
 		checkGeo(&status, paths.GeoDir(), s.now(), cfg.VPN.ForceProviderDomains)
 	}
@@ -338,21 +350,120 @@ func (s *Service) checkGateway(ctx context.Context, status *Status, cfg config.C
 	}
 }
 
-func (s *Service) checkTunnel(ctx context.Context, status *Status, cfg config.Config) {
+func (s *Service) checkSelective(ctx context.Context, status *Status, cfg config.Config, live liveState, paths config.Paths, selective bool, prefixes []netip.Prefix, readErr error) {
 	if s.deps.Runner == nil {
 		status.add(LevelFail, "tunnel", "system command runner is unavailable")
 		return
 	}
-	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner, cfg.GatewayOnly)
+	ctx, cancel := context.WithTimeout(ctx, statusProbeTimeout)
+	defer cancel()
+	service, err := singBoxServiceState(ctx, s.deps.Runner)
+	if err != nil {
+		status.add(LevelFail, "service", err.Error())
+		return
+	}
+	status.ServiceRunning = service == sysexec.ServiceRunning
+	if !status.ServiceRunning {
+		status.add(LevelWarn, "service", "sing-box is stopped")
+		return
+	}
+	status.add(LevelOK, "service", "sing-box is running")
+	if selective != cfg.GatewayOnly {
+		status.add(LevelFail, "tunnel", errTunnelModeChanged.Error())
+		return
+	}
+	if readErr == nil {
+		addr := live.gateway
+		if !addr.IsValid() {
+			addr, _ = netip.ParseAddrPort(cfg.Gateway.Socks)
+		}
+		iface, routeErr := launchd.CheckGatewayRoutes(ctx, s.deps.Runner, launchd.GatewayRoutes{Installed: true, Running: true, RequireActive: true, Prefixes: prefixes, Socks: addr.Addr()})
+		status.TunnelInterface = iface
+		if routeErr != nil {
+			status.add(LevelFail, "tunnel", routeErr.Error())
+		} else if applied, err := s.installedPrefixes(paths); err != nil {
+			status.add(LevelFail, "tunnel", fmt.Sprintf("cannot verify installed gateway rule-set: %v", err))
+		} else if !slices.Equal(applied, prefixes) {
+			status.add(LevelFail, "tunnel", "saved gateway CIDRs differ from installed rule-set; run: twarp apply")
+		} else {
+			status.TunnelAddr = netip.MustParsePrefix(render.GatewayOnlyTUNAddress).Addr().String()
+			status.TunnelActive = true
+			status.add(LevelOK, "tunnel", iface+" holds gateway routes")
+		}
+	}
+	if len(cfg.Gateway.Domains) == 0 {
+		return
+	}
+	raw, err := s.deps.Runner.Run(ctx, "scutil", "--dns")
+	if err == nil {
+		err = checkResolvers(string(raw), cfg.Gateway.Domains)
+	}
+	if err != nil {
+		status.add(LevelFail, "gateway DNS", err.Error())
+		return
+	}
+	status.add(LevelOK, "gateway DNS", "system resolvers use "+render.GatewayOnlyTUNDNS)
+}
+
+// Inspect the unscoped DNS configuration without querying any private name.
+func checkResolvers(text string, domains []string) error {
+	global, _, _ := strings.Cut(text, "DNS configuration (for ")
+	found := make(map[string]bool, len(domains))
+	for block := range strings.SplitSeq(global, "resolver #") {
+		var domain string
+		ok, server := true, false
+		for line := range strings.SplitSeq(block, "\n") {
+			key, value, has := strings.Cut(line, ":")
+			if !has {
+				continue
+			}
+			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+			switch {
+			case key == "domain":
+				domain = strings.ToLower(strings.TrimSuffix(value, "."))
+			case strings.HasPrefix(key, "nameserver["):
+				server = true
+				ok = ok && value == render.GatewayOnlyTUNDNS
+			case key == "port":
+				ok = ok && value == "53"
+			case key == "reach":
+				ok = ok && !strings.Contains(value, "Not Reachable")
+			}
+		}
+		if domain == "" {
+			continue
+		}
+		for _, suffix := range domains {
+			suffix = strings.ToLower(strings.TrimSuffix(suffix, "."))
+			if domain != suffix && !strings.HasSuffix(domain, "."+suffix) {
+				continue
+			}
+			if !ok || !server {
+				return fmt.Errorf("resolver for %s does not reliably use %s", domain, render.GatewayOnlyTUNDNS)
+			}
+			found[domain] = true
+		}
+	}
+	for _, domain := range domains {
+		if !found[strings.ToLower(strings.TrimSuffix(domain, "."))] {
+			return fmt.Errorf("missing system resolver for %s", domain)
+		}
+	}
+	return nil
+}
+
+func (s *Service) checkTunnel(ctx context.Context, status *Status) {
+	if s.deps.Runner == nil {
+		status.add(LevelFail, "tunnel", "system command runner is unavailable")
+		return
+	}
+	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner, false)
 	if err != nil {
 		status.add(LevelFail, "tunnel", err.Error())
 		return
 	}
 	status.TunnelInterface, status.TunnelAddr = conflict.Interface, conflict.Addr
-	routes := "the default route"
-	if cfg.GatewayOnly {
-		routes = "gateway routes"
-	}
+	const routes = "the default route"
 	switch {
 	case conflict.OwnTUN:
 		// A stale own utun can outlive the service after `twarp stop`
@@ -372,10 +483,6 @@ func (s *Service) checkTunnel(ctx context.Context, status *Status, cfg config.Co
 	case conflict.Hint != "":
 		status.add(LevelFail, "tunnel", fmt.Sprintf("%s %s: %s", conflict.Interface, conflict.Addr, conflict.Hint))
 	default:
-		if cfg.GatewayOnly {
-			status.add(LevelWarn, "tunnel", fmt.Sprintf("gateway DNS route via %s: twarp gateway routes are not active", conflict.Interface))
-			return
-		}
 		status.add(LevelWarn, "tunnel", fmt.Sprintf("default route via %s: twarp tunnel is not active", conflict.Interface))
 	}
 }
@@ -392,8 +499,7 @@ func singBoxServiceState(ctx context.Context, runner sysexec.Runner) (sysexec.Se
 	return state, nil
 }
 
-func checkGatewayCIDRs(status *Status, paths config.Paths) {
-	prefixes, err := state.ReadPrefixes(paths.GatewayIPsFile(), paths.LockFile())
+func checkGatewayCIDRs(status *Status, prefixes []netip.Prefix, err error) {
 	if err != nil {
 		status.add(LevelFail, "gateway CIDRs", err.Error())
 		return

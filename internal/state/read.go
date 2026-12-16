@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -59,18 +60,42 @@ func readStateFile(file string) (diskState, error) {
 	return state, nil
 }
 
+// LockForUpdate serializes install/apply with the first user edit. Publish a
+// fully owned inode without ever replacing the lock a concurrent writer chose.
+func LockForUpdate(path string, uid, gid int) (func(), error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		tmp, err := os.CreateTemp(filepath.Dir(path), ".gateway-lock-*")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
+		if err := tmp.Chown(uid, gid); err != nil {
+			return nil, err
+		}
+		if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	return lockShared(path, false)
+}
+
 // LockShared takes LOCK_SH on an existing lock file and returns its release
-// function. A missing lock file means no writer has ever run, so there is
-// nothing to wait for and nothing is created. apply holds this lock from
-// reading the state until the rule-set is written, so a concurrent Add cannot
-// be overwritten by a stale list.
+// function. Read-only callers never create a missing lock file.
 func LockShared(lockFile string) (func(), error) {
-	lock, err := os.Open(lockFile)
-	if errors.Is(err, os.ErrNotExist) {
+	return lockShared(lockFile, true)
+}
+
+func lockShared(lockFile string, optional bool) (func(), error) {
+	lock, err := os.OpenFile(lockFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if optional && errors.Is(err, os.ErrNotExist) {
 		return func() {}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open lock %q: %w", lockFile, err)
+	}
+	if info, err := lock.Stat(); err != nil || !info.Mode().IsRegular() {
+		_ = lock.Close()
+		return nil, fmt.Errorf("not a regular lock file: %s", lockFile)
 	}
 	for {
 		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_SH)

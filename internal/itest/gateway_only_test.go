@@ -64,7 +64,9 @@ func TestGatewayOnlyDNSMapsIPv4AndIPv6ToGatewayAcrossRestart(t *testing.T) {
 		}
 		addresses = append(addresses, address)
 	}
-	for _, typ := range []string{"HTTPS", "SVCB"} {
+	// macOS dig 9.10 interprets HTTPS and SVCB as a second hostname and
+	// sends two A queries. Use their DNS type codes on all versions.
+	for _, typ := range []string{"TYPE65", "TYPE64"} {
 		output, err := exec.Command("/usr/bin/dig", "+noall", "+comments", "+answer", "+time=1", "+tries=1", "@127.0.0.1", "-p", fmt.Sprint(dnsPort), host, typ).CombinedOutput()
 		if err != nil || !strings.Contains(string(output), "status: NOERROR") || !strings.Contains(string(output), "ANSWER: 0") {
 			t.Fatalf("gateway %s address hints must be suppressed: %v\n%s", typ, err, output)

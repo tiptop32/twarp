@@ -144,6 +144,37 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 		return err
 	}
 
+	if options.LockState == nil || options.RenderConfig == nil || options.WriteRuleSet == nil {
+		return errors.New("render operations are incomplete")
+	}
+	var configJSON []byte
+	var releaseState func()
+	prepare := func() error {
+		unlock, lockErr := options.LockState()
+		if lockErr != nil {
+			return fmt.Errorf("lock gateway state: %w", lockErr)
+		}
+		releaseState = unlock
+		data, renderErr := options.RenderConfig()
+		if renderErr != nil {
+			return fmt.Errorf("render sing-box config: %w", renderErr)
+		}
+		configJSON = data
+		return nil
+	}
+	defer func() {
+		if releaseState != nil {
+			releaseState()
+		}
+	}()
+	// The rules directory signals installation to gateway add. Validate the
+	// selective routes before creating it, even on a first install.
+	if options.Config.GatewayOnly {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+
 	directories := []string{options.Paths.RulesDir()}
 	if !options.Config.GatewayOnly {
 		directories = append(directories, options.Paths.GeoDir())
@@ -173,14 +204,11 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 		}
 	}
 
-	if options.LockState == nil || options.RenderConfig == nil || options.WriteRuleSet == nil {
-		return errors.New("render operations are incomplete")
+	if !options.Config.GatewayOnly {
+		if err := prepare(); err != nil {
+			return err
+		}
 	}
-	releaseState, err := options.LockState()
-	if err != nil {
-		return fmt.Errorf("lock gateway state: %w", err)
-	}
-	defer func() { releaseState() }()
 	ruleSetPath := render.RuleSetPath(options.Paths.RulesDir())
 	previousRuleSet, readErr := deps.FS.ReadFile(ruleSetPath)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
@@ -226,10 +254,6 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 			return errors.Join(cause, fmt.Errorf("restore sing-box config: %w", restoreErr))
 		}
 		return cause
-	}
-	configJSON, err := options.RenderConfig()
-	if err != nil {
-		return fmt.Errorf("render sing-box config: %w", err)
 	}
 	candidatePath, err := deps.FS.WriteFileCandidate(options.Paths.OutConfig(), configJSON, 0o600)
 	if err != nil {

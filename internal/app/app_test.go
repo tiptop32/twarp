@@ -23,7 +23,12 @@ type testSys struct {
 func (system testSys) Geteuid() int                   { return system.euid }
 func (system testSys) Getenv(name string) string      { return system.env[name] }
 func (testSys) LookupUser(string) (*user.User, error) { return nil, errors.New("no users") }
-func (testSys) Stat(name string) (os.FileInfo, error) { return os.Stat(name) }
+func (testSys) Stat(name string) (os.FileInfo, error) {
+	if strings.HasPrefix(name, "/Library/LaunchDaemons/") {
+		return nil, os.ErrNotExist
+	}
+	return os.Stat(name)
+}
 
 func newTestService(t *testing.T, euid int) (*Service, string) {
 	t.Helper()

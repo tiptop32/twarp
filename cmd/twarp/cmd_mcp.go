@@ -29,16 +29,12 @@ func runMCP(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		_, _ = fmt.Fprintln(stderr, "twarp mcp: usage: twarp mcp")
 		return 2
 	}
-	gateway, err := deps.app(app.ActorMCP).Gateway()
-	if err != nil {
+	service := deps.app(app.ActorMCP)
+	if _, err := service.Gateway(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "twarp mcp: %v\n", err)
 		return 1
 	}
-	server := mcpserver.NewServer(gateway, mcpserver.Info{
-		AllowedRanges: gateway.AllowedRanges(),
-		Installed:     gateway.Installed,
-		Version:       mcpServerVersion,
-	})
+	server := mcpserver.NewServer(service.Gateway, mcpServerVersion)
 	factory := deps.MCPTransport
 	if factory == nil {
 		factory = func(stdin io.Reader, stdout io.Writer) mcpTransport {

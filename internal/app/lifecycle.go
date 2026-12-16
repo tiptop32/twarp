@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -56,12 +57,26 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 	if mode != cfg.GatewayOnly {
 		return "", errTunnelModeChanged
 	}
-	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner, cfg.GatewayOnly)
-	if err != nil {
-		return "", err
-	}
-	if conflict.Hint != "" {
-		return "", fmt.Errorf("%s (%s %s)", conflict.Hint, conflict.Interface, conflict.Addr)
+	var conflict launchd.Conflict
+	var spec launchd.GatewayRoutes
+	if mode {
+		release, err := state.LockShared(paths.LockFile())
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		spec, err = s.startGatewayRoutes(paths, installed, cfg.Gateway.Domains)
+		if err != nil {
+			return "", fmt.Errorf("check installed gateway: %w; run: twarp apply", err)
+		}
+	} else {
+		conflict, err = launchd.DetectConflict(ctx, s.deps.Runner, false)
+		if err != nil {
+			return "", err
+		}
+		if conflict.Hint != "" {
+			return "", fmt.Errorf("%s (%s %s)", conflict.Hint, conflict.Interface, conflict.Addr)
+		}
 	}
 
 	// A stale own utun can retain the route after bootout. The launchd state
@@ -72,6 +87,15 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("inspect sing-box service: %w", printErr)
 	}
 	running := state == sysexec.ServiceRunning
+	if mode {
+		spec.Running = running
+		spec.RequireActive = running
+		conflict.Interface, err = launchd.CheckGatewayRoutes(ctx, s.deps.Runner, spec)
+		if err != nil {
+			return "", err
+		}
+		conflict.OwnTUN = conflict.Interface != ""
+	}
 	if conflict.OwnTUN && running {
 		if err := sysexec.Enable(ctx, s.deps.Runner, sysexec.SystemTarget()); err != nil {
 			return "", err
@@ -84,11 +108,7 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if running {
-		routes := "the default route"
-		if cfg.GatewayOnly {
-			routes = "gateway routes"
-		}
-		return s.startResult(ctx, cfg, "sing-box is running but does not hold "+routes+" yet; check: twarp status")
+		return s.startResult(ctx, cfg, "sing-box is running but does not hold the default route yet; check: twarp status")
 	}
 	if state == sysexec.ServiceStopped {
 		err = sysexec.Kickstart(ctx, s.deps.Runner, sysexec.SystemTarget())
@@ -102,6 +122,127 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 }
 
 var errTunnelModeChanged = errors.New("installed sing-box tunnel mode differs from twarp.yaml; run: sudo twarp install")
+
+// gatewaySpec reads the rendered endpoint, never resolving a hostname twice.
+func gatewaySpec(data []byte, domains []string) (launchd.GatewayRoutes, error) {
+	var doc singbox.Config
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return launchd.GatewayRoutes{}, err
+	}
+	var installed []string
+	for _, r := range doc.Route.Rules {
+		if r.Outbound == OutboundGateway {
+			installed = append(installed, r.DomainSuffix...)
+		}
+	}
+	if !slices.Equal(installed, domains) {
+		return launchd.GatewayRoutes{}, errors.New("gateway domains differ from installed rules")
+	}
+	for _, out := range doc.Outbounds {
+		if out.Tag == OutboundGateway {
+			addr, err := netip.ParseAddr(out.Server)
+			return launchd.GatewayRoutes{Installed: true, Socks: addr}, err
+		}
+	}
+	return launchd.GatewayRoutes{}, errors.New("missing gateway outbound")
+}
+
+func (s *Service) startGatewayRoutes(paths config.Paths, data []byte, domains []string) (launchd.GatewayRoutes, error) {
+	spec, err := gatewaySpec(data, domains)
+	if err != nil {
+		return spec, err
+	}
+	spec.Prefixes, err = s.installedPrefixes(paths)
+	return spec, err
+}
+
+func (s *Service) installedPrefixes(paths config.Paths) ([]netip.Prefix, error) {
+	raw, err := s.deps.FS.ReadFile(render.RuleSetPath(paths.RulesDir()))
+	if err != nil {
+		return nil, err
+	}
+	var set singbox.SourceRuleSet
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, err
+	}
+	if set.Version != 2 || set.Rules == nil {
+		return nil, errors.New("invalid gateway rule-set")
+	}
+	var prefixes []netip.Prefix
+	for _, rule := range set.Rules {
+		for _, cidr := range rule.IPCIDR {
+			p, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return nil, err
+			}
+			prefixes = append(prefixes, p.Masked())
+		}
+	}
+	return prefixes, nil
+}
+
+// installedMode uses public installation markers, not the root-only config.
+func (s *Service) installedMode() (installed, selective bool, err error) {
+	stat := s.deps.Sys.Stat
+	if s.deps.FS != nil {
+		stat = s.deps.FS.Stat
+	}
+	if _, err := stat(launchd.SingBoxPlistPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	// A separate output tree must not inherit the system installation's mode.
+	// The generated plist names the config in ProgramArguments after -c.
+	if s.deps.Sys.Getenv("TWARP_OUT") != "" && s.deps.FS != nil {
+		raw, readErr := s.deps.FS.ReadFile(launchd.SingBoxPlistPath)
+		if readErr != nil {
+			return false, false, readErr
+		}
+		var plist struct {
+			Args []string `xml:"dict>array>string"`
+		}
+		if err := xml.Unmarshal(raw, &plist); err != nil {
+			return false, false, fmt.Errorf("read installed config path: %w", err)
+		}
+		idx := slices.Index(plist.Args, "-c")
+		if idx < 0 || idx+1 >= len(plist.Args) {
+			return false, false, errors.New("missing installed config path")
+		}
+		paths := config.Paths{Out: config.OutputDir(s.deps.Sys)}
+		if filepath.Clean(plist.Args[idx+1]) != paths.OutConfig() {
+			return false, false, nil
+		}
+	}
+	_, err = stat(launchd.GeoPlistPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, true, nil
+	}
+	return true, false, err
+}
+
+// CheckGatewayInstall allows a mode transition but only trusts a running
+// selective installation to own existing gateway routes.
+func (s *Service) CheckGatewayInstall(ctx context.Context, prefixes []netip.Prefix, socks netip.Addr) error {
+	_, selective, err := s.installedMode()
+	if err != nil {
+		return err
+	}
+	return s.checkCandidate(ctx, launchd.GatewayRoutes{Installed: selective, Prefixes: prefixes, Socks: socks})
+}
+
+func (s *Service) checkCandidate(ctx context.Context, spec launchd.GatewayRoutes) error {
+	if spec.Installed {
+		service, err := singBoxServiceState(ctx, s.deps.Runner)
+		if err != nil {
+			return err
+		}
+		spec.Running = service == sysexec.ServiceRunning
+	}
+	_, err := launchd.CheckGatewayRoutes(ctx, s.deps.Runner, spec)
+	return err
+}
 
 func installedGatewayOnly(data []byte) (bool, error) {
 	var doc struct {
@@ -227,7 +368,7 @@ func (s *Service) Apply(ctx context.Context) (string, error) {
 	}
 	// Hold LOCK_SH from reading the state until the rule-set is written: a
 	// concurrent gateway add (CLI, TUI or MCP) waits instead of being overwritten.
-	release, err := state.LockShared(resolved.LockFile())
+	release, err := state.LockForUpdate(resolved.LockFile(), uid, gid)
 	if err != nil {
 		return "", s.failApply(err)
 	}
@@ -261,6 +402,17 @@ func (s *Service) Apply(ctx context.Context) (string, error) {
 	if mode != cfg.GatewayOnly {
 		release()
 		return "", s.failApply(errTunnelModeChanged)
+	}
+	if cfg.GatewayOnly {
+		spec, err := gatewaySpec(data, cfg.Gateway.Domains)
+		if err == nil {
+			spec.Prefixes = prefixes
+			err = s.checkCandidate(ctx, spec)
+		}
+		if err != nil {
+			release()
+			return "", s.failApply(err)
+		}
 	}
 	// Gateway refresh must not depend on an optional user process. The
 	// encrypted local hop fails closed even if another job owns its port.

@@ -45,7 +45,10 @@ func (startFakeFS) WriteFileCandidate(string, []byte, fs.FileMode) (string, erro
 	return "", nil
 }
 func (startFakeFS) PromoteFile(string, string) error { return nil }
-func (filesystem startFakeFS) ReadFile(string) ([]byte, error) {
+func (filesystem startFakeFS) ReadFile(path string) ([]byte, error) {
+	if filepath.Base(path) == "gateway-ip.json" {
+		return []byte(`{"version":2,"rules":[]}`), nil
+	}
 	if filesystem.installed == nil {
 		return nil, os.ErrNotExist
 	}
@@ -124,19 +127,13 @@ func TestStartGatewayOnlyCoexistsWithForeignDefault(t *testing.T) {
 			start: true, summary: "started; check: twarp status",
 		},
 		{
-			name: "foreign tunnel and running service", address: "172.19.0.1",
-			state:   sysexec.Response{Output: []byte("state = running\n")},
-			summary: "sing-box is running but does not hold gateway routes yet; check: twarp status",
+			name: "running service without routes", address: "172.20.0.1",
+			state: sysexec.Response{Output: []byte("state = running\n")},
 		},
 		{
 			name: "selective tunnel and running service", address: "172.20.0.1",
 			state:   sysexec.Response{Output: []byte("state = running\n")},
 			summary: "already running on utun4",
-		},
-		{
-			name: "stale selective tunnel", address: "172.20.0.1",
-			state: sysexec.Response{Err: errors.New("Could not find service")},
-			start: true, summary: "started; check: twarp status",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -151,20 +148,29 @@ func TestStartGatewayOnlyCoexistsWithForeignDefault(t *testing.T) {
 				t.Fatal(err)
 			}
 			expect := []sysexec.ExpectedCall{
-				{Call: sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}}, Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: utun4\n")}},
-				{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun4"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n\tinet " + tt.address + " --> " + tt.address + " netmask 0xfffffffc\n")}},
 				{Call: startPrintCall, Response: tt.state},
+				{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#2 UGSc utun2\nInternet6:\ndefault link#2 UGSc utun2\n")}},
+				{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n inet " + tt.address + "\n inet6 " + map[bool]string{true: "fdfe:dcba:9877::1", false: "2001:db8::1"}[tt.address == "172.20.0.1"] + " prefixlen 126\n")}},
 				{Call: sysexec.Call{Name: "launchctl", Args: []string{"enable", "system/dev.twarp.singbox"}}},
+			}
+			if tt.summary == "" {
+				expect = expect[:3]
+			} else if !tt.start {
+				expect[1].Output = []byte("Internet:\ndefault link#2 UGSc utun2\n172.20/30 link#4 UGSc utun4\n100.127/16 link#4 UGSc utun4\nInternet6:\nfdfe:dcba:9877:1::/64 link#4 UGSc utun4\n")
 			}
 			if tt.start {
 				expect = append(expect, sysexec.ExpectedCall{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootstrap", "system", "/Library/LaunchDaemons/dev.twarp.singbox.plist"}}})
 			}
 			runner := &sysexec.Fake{Expect: expect}
 			service.deps.Runner, service.deps.FS = runner, startFakeFS{
-				installed: []byte(`{"inbounds":[{"type":"tun","address":["172.20.0.1/30","fdfe:dcba:9877::1/126"]}]}`),
+				installed: []byte(`{"inbounds":[{"type":"tun","address":["172.20.0.1/30","fdfe:dcba:9877::1/126"]}],"outbounds":[{"tag":"gateway","server":"100.64.0.10"}],"route":{"rules":[{"outbound":"gateway","domain_suffix":["intra.example"]}]}}`),
 			}
 			summary, err := service.Start(t.Context())
-			if err != nil || summary != tt.summary {
+			if tt.summary == "" {
+				if err == nil || !strings.Contains(err.Error(), "via utun2") {
+					t.Fatalf("missing gateway routes: %v", err)
+				}
+			} else if err != nil || summary != tt.summary {
 				t.Fatalf("Start() = (%q, %v), want %q", summary, err, tt.summary)
 			}
 			if err := runner.Verify(); err != nil {
@@ -207,6 +213,7 @@ func TestStartRefusesUnappliedTunnelModeBeforeStartingOrUpdatingDNS(t *testing.T
 			installed: []byte(`{"inbounds":[{"type":"tun","address":["172.20.0.1/30","fdfe:dcba:9877::1/126"]}]}`),
 			wantError: "tunnel mode differs",
 		},
+		{name: "changed gateway domains", gatewayOnly: true, installed: []byte(`{"inbounds":[{"type":"tun","address":["172.20.0.1/30"]}],"route":{"rules":[{"outbound":"gateway","domain_suffix":["old.example"]}]}}`), wantError: "gateway domains differ"},
 		{name: "full tunnel without installed config", wantError: "read installed sing-box config"},
 		{name: "no TUN inbound", installed: []byte(`{"inbounds":[]}`), wantError: "no installed TUN inbound"},
 		{

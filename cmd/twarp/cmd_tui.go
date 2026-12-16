@@ -198,6 +198,7 @@ type tuiModel struct {
 	status        app.Status
 	statusLoaded  bool
 	statusLoading bool
+	statusQueued  bool
 	egress        *egressResult
 	// stopPending records what the start/stop prompt offered, so a status
 	// refresh while it is open cannot flip the action.
@@ -362,6 +363,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case statusMsg:
+		if m.statusQueued {
+			m.statusQueued = false
+			return m, m.loadStatus(false)
+		}
 		m.status, m.statusLoaded, m.statusLoading = msg.status, true, false
 		if msg.network {
 			m.egress = egressFrom(msg.status)
@@ -400,7 +405,12 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setMessage(lastLine(text), msg.err != nil)
 		// start and stop move the default route: an earlier egress result is stale.
-		m.statusLoading, m.egress = true, nil
+		m.egress = nil
+		if m.statusLoading {
+			m.statusQueued = true
+			return m, tea.Batch(m.loadRoutes(), m.loadConnections())
+		}
+		m.statusLoading = true
 		return m, tea.Batch(m.loadStatus(false), m.loadRoutes(), m.loadConnections())
 	case fastTickMsg:
 		// Poll only what is on screen: connections and logs change all the time,
@@ -488,7 +498,7 @@ func (m tuiModel) updateBrowse(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.setMessage("status is still loading", true)
 			return m, nil
 		}
-		m.mode, m.stopPending = modeConfirmToggle, m.status.TunnelActive
+		m.mode, m.stopPending = modeConfirmToggle, m.status.ServiceRunning || m.status.TunnelActive
 		return m, nil
 	case "a":
 		return m, m.runRoot("apply", ipc.OpApply, "apply")
@@ -670,7 +680,7 @@ func (m tuiModel) viewStatusGrid() string {
 	switch {
 	case status.TunnelActive:
 		running = dot(app.LevelOK) + " Running"
-	case status.SingBoxRunning:
+	case status.ServiceRunning || status.SingBoxRunning:
 		running = dot(app.LevelWarn) + " Up, not routing"
 	}
 	tun := "—"

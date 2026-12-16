@@ -36,9 +36,11 @@ const GatewayOnlyTUNDNS = "172.20.0.2"
 // GatewayOnlyTUNAddress identifies the selective tunnel in installed configs.
 const GatewayOnlyTUNAddress = "172.20.0.1/30"
 
+// Selective TUN and FakeIP networks are also reserved by route preflight.
 const (
-	gatewayFakeIPv4 = "100.127.0.0/16"
-	gatewayFakeIPv6 = "fdfe:dcba:9877:1::/64"
+	GatewayOnlyTUNIPv6 = "fdfe:dcba:9877::1/126"
+	GatewayFakeIPv4    = "100.127.0.0/16"
+	GatewayFakeIPv6    = "fdfe:dcba:9877:1::/64"
 )
 
 var directSuffixes = []string{"ru", "su", "xn--p1ai"}
@@ -95,9 +97,9 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 	}
 	host, port, socksPrefix := socks.Addr().String(), socks.Port(), hostPrefix(socks.Addr())
 	if cfg.GatewayOnly && opts.Inbound == InboundTUN {
-		inbound.Address = []string{GatewayOnlyTUNAddress, "fdfe:dcba:9877::1/126"}
+		inbound.Address = []string{GatewayOnlyTUNAddress, GatewayOnlyTUNIPv6}
 		inbound.DNSMode = "disabled"
-		inbound.RouteAddress = []string{GatewayOnlyTUNDNS + "/32", gatewayFakeIPv4, gatewayFakeIPv6}
+		inbound.RouteAddress = []string{GatewayOnlyTUNDNS + "/32", GatewayFakeIPv4, GatewayFakeIPv6}
 		inbound.RouteAddressSet = []string{"gateway-ip"}
 		inbound.RouteExcludeAddress = []string{socksPrefix}
 	}
@@ -233,7 +235,7 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 	}
 	if cfg.GatewayOnly {
 		generated.DNS.Servers = append(generated.DNS.Servers, singbox.DNSServer{
-			Type: "fakeip", Tag: "gateway-fakeip", Inet4Range: gatewayFakeIPv4, Inet6Range: gatewayFakeIPv6,
+			Type: "fakeip", Tag: "gateway-fakeip", Inet4Range: GatewayFakeIPv4, Inet6Range: GatewayFakeIPv6,
 		})
 		generated.Experimental.CacheFile = &singbox.CacheFile{
 			Enabled: true, Path: filepath.Join(opts.Paths.Out, "gateway-fakeip.db"), StoreFakeIP: true,

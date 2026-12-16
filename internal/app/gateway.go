@@ -10,6 +10,7 @@ import (
 
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
+	"github.com/tiptop32/twarp/internal/launchd"
 	"github.com/tiptop32/twarp/internal/render"
 	"github.com/tiptop32/twarp/internal/state"
 )
@@ -62,12 +63,6 @@ func (s *Service) Gateway() (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	// the address keeps CIDRs that contain the SOCKS host out of the list
-	socks, err := s.GatewaySOCKS(context.Background(), cfg)
-	if err != nil {
-		return nil, err
-	}
-	gatewaySocks := socks.Addr()
 
 	var running func() bool
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
@@ -77,14 +72,41 @@ func (s *Service) Gateway() (*Gateway, error) {
 	if s.deps.Clash != nil && (err == nil || cfg.GatewayOnly) {
 		running = s.deps.Clash(cfg, secrets)
 	}
+	checkMode := func() (bool, error) {
+		installed, selective, err := s.installedMode()
+		if err != nil {
+			return false, err
+		}
+		if installed && selective != cfg.GatewayOnly {
+			return false, errTunnelModeChanged
+		}
+		return selective, nil
+	}
+	writeRules := render.OnChangeWriter(paths.RulesDir())
 	store := state.New(state.Options{
 		File:          paths.GatewayIPsFile(),
 		LockFile:      paths.LockFile(),
 		AuditFile:     paths.AuditFile(),
 		AllowedRanges: cfg.Gateway.AllowedRanges,
-		GatewaySocks:  gatewaySocks,
-		OnChange:      render.OnChangeWriter(paths.RulesDir()),
-		Running:       running,
+		ResolveSocks: func(ctx context.Context) (netip.Addr, error) {
+			socks, err := s.GatewaySOCKS(ctx, cfg)
+			return socks.Addr(), err
+		},
+		BeforeAdd: func(ctx context.Context, prefixes []netip.Prefix, gatewaySocks netip.Addr) error {
+			selective, err := checkMode()
+			if err != nil || !cfg.GatewayOnly {
+				return err
+			}
+			return s.checkCandidate(ctx, launchd.GatewayRoutes{Prefixes: prefixes, Socks: gatewaySocks, Installed: selective})
+		},
+		OnChange: func(prefixes []netip.Prefix) error {
+			// In selective mode only Apply may publish the checked rule-set.
+			if _, err := checkMode(); err != nil || cfg.GatewayOnly {
+				return err
+			}
+			return writeRules(prefixes)
+		},
+		Running: running,
 	})
 	gateway := NewGateway(store, s.actor, cfg.Gateway.AllowedRanges, paths.RulesDir())
 	if cfg.GatewayOnly {

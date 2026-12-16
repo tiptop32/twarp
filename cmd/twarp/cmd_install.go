@@ -42,7 +42,8 @@ func runInstall(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	options := launchd.Options{
 		Paths: paths, Config: cfg, Secrets: secrets,
 		LockState: func() (func(), error) {
-			return state.LockShared(paths.LockFile())
+			uid, gid, _, _ := config.Owner(deps.Sys)
+			return state.LockForUpdate(paths.LockFile(), uid, gid)
 		},
 		GeoUpdate: func(ctx context.Context) error {
 			_, err := geo.Update(ctx, geo.Options{
@@ -60,6 +61,11 @@ func runInstall(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 			socks, err := deps.app(app.ActorCLI).GatewaySOCKS(context.Background(), cfg)
 			if err != nil {
 				return nil, err
+			}
+			if cfg.GatewayOnly {
+				if err := deps.app(app.ActorCLI).CheckGatewayInstall(context.Background(), prefixes, socks.Addr()); err != nil {
+					return nil, err
+				}
 			}
 			return render.Render(cfg, secrets, prefixes, render.Options{Paths: paths, Inbound: render.InboundTUN, GatewaySocks: socks})
 		},

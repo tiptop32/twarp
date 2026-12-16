@@ -76,6 +76,8 @@ func TestRunInstallGatewayOnlyWithoutSecretsOrGeo(t *testing.T) {
 		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun4"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n")}},
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"print", "system/homebrew.mxcl.sing-box"}}, Response: sysexec.Response{Err: notLoaded}},
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"print", "gui/501/homebrew.mxcl.sing-box"}}, Response: sysexec.Response{Err: notLoaded}},
+		{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#4 UGSc utun4\nInternet6:\ndefault link#4 UGSc utun4\n")}},
+		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n inet 192.0.2.2\n")}},
 		{Call: sysexec.Call{Name: "/test/sing-box", Args: []string{"check", "-c", filepath.Join(fixture.out, "config.json.candidate")}}},
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootout", "system/dev.twarp.singbox"}}, Response: sysexec.Response{Err: absent}},
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"enable", sysexec.SystemTarget()}}},
@@ -84,8 +86,16 @@ func TestRunInstallGatewayOnlyWithoutSecretsOrGeo(t *testing.T) {
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootstrap", "system", launchd.DaemonPlistPath}}},
 		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootout", "system/dev.twarp.geo"}}, Response: sysexec.Response{Err: absent}},
 	}}
-	fixture.deps.Runner, fixture.deps.FS = runner, &cliFakeFS{}
+	filesystem := &cliFakeFS{stats: map[string]error{launchd.SingBoxPlistPath: os.ErrNotExist}}
+	fixture.deps.Runner, fixture.deps.FS = runner, filesystem
 	fixture.deps.Executable = func() (string, error) { return "/test/twarp", nil }
+	conflict := &sysexec.Fake{Expect: append([]sysexec.ExpectedCall(nil), runner.Expect[:7]...)}
+	conflict.Expect[5].Output = []byte("Internet:\ndefault link#4 UGSc utun4\n100.127/16 link#4 UGSc utun4\nInternet6:\ndefault link#4 UGSc utun4\n")
+	fixture.deps.Runner = conflict
+	if _, msg, code := runCLIForTest([]string{"install"}, fixture.deps); code == 0 || !strings.Contains(msg, "100.127.0.0/16 on utun4") || len(filesystem.writes) != 0 || render.Installed(filepath.Join(fixture.out, "rules")) {
+		t.Fatalf("unsafe first install: %d %s, writes %v", code, msg, filesystem.writes)
+	}
+	fixture.deps.Runner = runner
 	stdout, stderr, code := runCLIForTest([]string{"install"}, fixture.deps)
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "installed sing-box and twarpd launchd services") {
 		t.Fatalf("gateway-only install = (%d, %q, %q), want services installed without geo or VPN", code, stdout, stderr)
@@ -137,9 +147,6 @@ func TestRunInstallAndUninstallRequireRoot(t *testing.T) {
 func TestRunInstallHoldsStateLockUntilRuleSetWrite(t *testing.T) {
 	fixture := newCLIRenderFixture(t, 0)
 	lockPath := filepath.Join(fixture.home, "gateway-ips.lock")
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	notLoaded := errors.New("service not found")
 	absent := errors.New("No such process")

@@ -16,6 +16,7 @@ import (
 
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
+	"github.com/tiptop32/twarp/internal/launchd"
 	"github.com/tiptop32/twarp/internal/socksprobe"
 	"github.com/tiptop32/twarp/internal/sysexec"
 )
@@ -31,7 +32,7 @@ func runCheckTunnel(t *testing.T, expect []sysexec.ExpectedCall) (Status, *sysex
 	runner := &sysexec.Fake{Expect: expect}
 	service := New(Deps{Runner: runner}, ActorTUI)
 	var status Status
-	service.checkTunnel(context.Background(), &status, config.Config{})
+	service.checkTunnel(context.Background(), &status)
 	return status, runner
 }
 
@@ -124,64 +125,74 @@ func TestCheckTunnelKeepsForeignAndPhysicalRoutesWithoutPrint(t *testing.T) {
 	}
 }
 
-func TestCheckTunnelGatewayOnlyRequiresOwnRouteAndRunningService(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		iface   string
-		address string
-		print   *sysexec.Response
-		active  bool
-		level   Level
-		detail  string
-	}{
-		{
-			name: "foreign tunnel uses legacy address", iface: "utun4", address: "172.19.0.1",
-			level: LevelWarn, detail: "twarp gateway routes are not active",
-		},
-		{
-			name: "physical route", iface: "en0",
-			level: LevelWarn, detail: "twarp gateway routes are not active",
-		},
-		{
-			name: "own selective tunnel", iface: "utun9", address: "172.20.0.1",
-			print:  &sysexec.Response{Output: []byte("state = running\n")},
-			active: true, level: LevelOK, detail: "holds gateway routes",
-		},
-		{
-			name: "stale selective tunnel", iface: "utun9", address: "172.20.0.1",
-			print: &sysexec.Response{Err: errors.New("Could not find specified service")},
-			level: LevelFail, detail: "holds gateway routes, but the sing-box service is not running",
-		},
-		{
-			name: "stopped selective tunnel", iface: "utun9", address: "172.20.0.1",
-			print: &sysexec.Response{Output: []byte("state = not running\n")},
-			level: LevelFail, detail: "holds gateway routes, but the sing-box service is not running",
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			expect := []sysexec.ExpectedCall{{
-				Call:     sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}},
-				Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: " + tt.iface + "\n")},
-			}}
-			if tt.address != "" {
-				expect = append(expect, sysexec.ExpectedCall{
-					Call:     sysexec.Call{Name: "ifconfig", Args: []string{tt.iface}},
-					Response: sysexec.Response{Output: []byte(tt.iface + ": flags=8051\n\tinet " + tt.address + " --> " + tt.address + " netmask 0xfffffffc\n")},
-				})
+type selectiveFS struct{ startFakeFS }
+
+func installedFixture(t *testing.T, base string) startFakeFS {
+	t.Helper()
+	data, err := launchd.SingBoxPlist(config.Paths{Out: filepath.Join(base, "out"), SingBox: "/test/sing-box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startFakeFS{installed: data}
+}
+
+func (selectiveFS) Stat(path string) (os.FileInfo, error) {
+	if path == launchd.GeoPlistPath {
+		return nil, os.ErrNotExist
+	}
+	return startFileInfo{}, nil
+}
+
+func selectiveCalls() []sysexec.ExpectedCall {
+	return []sysexec.ExpectedCall{
+		{Call: checkTunnelPrintCall, Response: sysexec.Response{Output: []byte("state = running\n")}},
+		{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#1 UGSc en0\n172.20/30 link#9 UGSc utun9\n100.127/16 link#9 UGSc utun9\nInternet6:\nfdfe:dcba:9877:1::/64 link#9 UGSc utun9\n")}},
+		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun9: flags=8051\n inet 172.20.0.1\n inet6 fdfe:dcba:9877::1 prefixlen 126\n")}},
+		{Call: sysexec.Call{Name: "scutil", Args: []string{"--dns"}}, Response: sysexec.Response{Output: []byte("DNS configuration\nresolver #1\n domain : intra.example\n nameserver[0] : 172.20.0.2\n")}},
+	}
+}
+
+func TestSelectiveStatusSeparatesRoutesAndDNS(t *testing.T) {
+	for _, tc := range []struct{ name, detail string }{{"stopped", "sing-box is stopped"}, {"mode", "mode differs"}, {"nested resolver", "vm.intra.example"}, {"foreign route", "on utun7"}, {"incomplete", "incomplete"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, base := newTestService(t, 501)
+			path := filepath.Join(base, "home", "twarp.yaml")
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tt.print != nil {
-				expect = append(expect, sysexec.ExpectedCall{Call: checkTunnelPrintCall, Response: *tt.print})
+			cfg.GatewayOnly = true
+			service.deps.FS = selectiveFS{installedFixture(t, base)}
+			calls := selectiveCalls()
+			switch tc.name {
+			case "mode":
+				service.deps.FS = installedFixture(t, base)
+				calls = calls[:1]
+			case "stopped":
+				calls[0].Output = []byte("state = not running")
+				calls = calls[:1]
+			case "nested resolver":
+				calls[3].Output = append(calls[3].Output, []byte("resolver #2\n domain : vm.intra.example\n nameserver[0] : 192.0.2.4\n")...)
+			case "foreign route":
+				calls[1].Output = []byte(strings.Replace(string(calls[1].Output), "Internet6:", "100.64.1.7 link#7 UH utun7\nInternet6:", 1))
+			case "incomplete":
+				calls[1].Output = []byte("Internet:\n")
+				calls = append(calls[:2], calls[3])
 			}
-			runner := &sysexec.Fake{Expect: expect}
-			service := New(Deps{Runner: runner}, ActorTUI)
+			runner := &sysexec.Fake{Expect: calls}
+			service.deps.Runner = runner
 			var status Status
-			service.checkTunnel(t.Context(), &status, config.Config{GatewayOnly: true})
-			check, ok := tunnelCheck(status)
-			if status.TunnelActive != tt.active || status.TunnelInterface != tt.iface || status.TunnelAddr != tt.address {
-				t.Fatalf("status = %+v, want interface %s address %s active %t", status, tt.iface, tt.address, tt.active)
+			var prefixes []netip.Prefix
+			if tc.name == "foreign route" {
+				prefixes = []netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}
 			}
-			if !ok || check.Level != tt.level || !strings.Contains(check.Detail, tt.detail) || strings.Contains(check.Detail, "default route") {
-				t.Fatalf("tunnel check = %+v, want %s with %q and no default-route claim", check, tt.level, tt.detail)
+			_, selective, err := service.installedMode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			service.checkSelective(t.Context(), &status, cfg, liveState{}, config.Paths{Out: filepath.Join(base, "out")}, selective, prefixes, nil)
+			if status.Failed() != (tc.name != "stopped") || !strings.Contains(fmt.Sprint(status.Checks), tc.detail) || status.TunnelActive != (tc.name == "nested resolver") {
+				t.Fatalf("status: %+v", status)
 			}
 			if err := runner.Verify(); err != nil {
 				t.Fatal(err)
@@ -214,11 +225,8 @@ func TestStatusGatewayOnlyNetworkNeedsNeitherVPNNorGeo(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
-				{Call: sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}}, Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: utun9\n")}},
-				{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun9"}}, Response: sysexec.Response{Output: []byte("utun9: flags=8051\n\tinet 172.20.0.1 --> 172.20.0.1 netmask 0xfffffffc\n")}},
-				{Call: checkTunnelPrintCall, Response: sysexec.Response{Output: []byte("state = running\n")}},
-			}}
+			runner := &sysexec.Fake{Expect: selectiveCalls()}
+			service.deps.FS = selectiveFS{installedFixture(t, base)}
 			service.deps.Runner = runner
 			service.deps.HTTPClient = &http.Client{Transport: statusTransport(func(request *http.Request) (*http.Response, error) {
 				if request.URL.Path != "/version" {

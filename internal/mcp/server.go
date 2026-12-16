@@ -10,21 +10,6 @@ import (
 	"github.com/tiptop32/twarp/internal/app"
 )
 
-// Gateway is the part of the application layer the MCP tools use; *app.Gateway
-// implements it, so MCP, CLI and TUI share one validation and audit path.
-type Gateway interface {
-	ListGatewayCIDRs(ctx context.Context) ([]app.GatewayEntry, error)
-	AddGatewayCIDR(ctx context.Context, request app.AddGatewayRequest) (app.AddResult, error)
-	RemoveGatewayCIDR(ctx context.Context, cidr string) (app.RemoveResult, error)
-}
-
-// Info supplies server metadata and read-only configuration shown to MCP clients.
-type Info struct {
-	AllowedRanges []netip.Prefix
-	Installed     func() bool
-	Version       string
-}
-
 type addInput struct {
 	CIDR    string `json:"cidr" jsonschema:"required IP address or CIDR prefix; domain names are not accepted"`
 	Comment string `json:"comment" jsonschema:"required short description of the host or network"`
@@ -65,14 +50,18 @@ type listOutput struct {
 }
 
 // NewServer constructs the twarp MCP server and registers its gateway tools.
-func NewServer(gateway Gateway, info Info) *sdk.Server {
-	server := sdk.NewServer(&sdk.Implementation{Name: "twarp", Version: info.Version}, nil)
+func NewServer(load func() (*app.Gateway, error), version string) *sdk.Server {
+	server := sdk.NewServer(&sdk.Implementation{Name: "twarp", Version: version}, nil)
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "gateway_ip_add",
 		Description: "Add an IP address or CIDR to networks reached through the SOCKS gateway (for example, a new VM). " +
 			"Domain names are not accepted. The CIDR must be inside an allowed range returned by gateway_ip_list, " +
 			"and broad ranges are rejected. Changes are applied without restarting sing-box.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, input addInput) (*sdk.CallToolResult, addOutput, error) {
+		gateway, err := load()
+		if err != nil {
+			return nil, addOutput{}, err
+		}
 		result, err := gateway.AddGatewayCIDR(ctx, app.AddGatewayRequest{CIDR: input.CIDR, Comment: input.Comment})
 		if err != nil {
 			return nil, addOutput{}, err
@@ -83,7 +72,7 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 			CoveredBy:      prefixString(result.CoveredBy),
 			Warnings:       nonNil(result.Warnings),
 			SingBoxRunning: result.SingBoxRunning,
-			Note:           mutationNote(info.Installed),
+			Note:           mutationNote(gateway.Installed()),
 		}, nil
 	})
 	sdk.AddTool(server, &sdk.Tool{
@@ -92,6 +81,10 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 			"Domain names are not accepted. Use gateway_ip_list to inspect configured CIDRs and allowed ranges. " +
 			"Changes are applied without restarting sing-box.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, input removeInput) (*sdk.CallToolResult, removeOutput, error) {
+		gateway, err := load()
+		if err != nil {
+			return nil, removeOutput{}, err
+		}
 		result, err := gateway.RemoveGatewayCIDR(ctx, input.CIDR)
 		if err != nil {
 			return nil, removeOutput{}, err
@@ -100,7 +93,7 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 			Status:         string(result.Status),
 			CIDR:           result.CIDR.String(),
 			SingBoxRunning: result.SingBoxRunning,
-			Note:           mutationNote(info.Installed),
+			Note:           mutationNote(gateway.Installed()),
 		}, nil
 	})
 	sdk.AddTool(server, &sdk.Tool{
@@ -108,13 +101,18 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 		Description: "List IP/CIDR networks reached through the SOCKS gateway and the allowed ranges for gateway_ip_add. " +
 			"These tools accept IP addresses and CIDRs, not domain names; changes apply without restarting sing-box.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, _ listInput) (*sdk.CallToolResult, listOutput, error) {
+		gateway, err := load()
+		if err != nil {
+			return nil, listOutput{}, err
+		}
+		allowedRanges := gateway.AllowedRanges()
 		entries, err := gateway.ListGatewayCIDRs(ctx)
 		if err != nil {
 			return nil, listOutput{}, err
 		}
 		output := listOutput{
 			CIDRs:         make([]listEntry, 0, len(entries)),
-			AllowedRanges: make([]string, 0, len(info.AllowedRanges)),
+			AllowedRanges: make([]string, 0, len(allowedRanges)),
 		}
 		for _, entry := range entries {
 			output.CIDRs = append(output.CIDRs, listEntry{
@@ -124,7 +122,7 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 				AddedAt: entry.AddedAt.UTC().Format(time.RFC3339),
 			})
 		}
-		for _, allowed := range info.AllowedRanges {
+		for _, allowed := range allowedRanges {
 			output.AllowedRanges = append(output.AllowedRanges, allowed.String())
 		}
 		return nil, output, nil
@@ -132,8 +130,8 @@ func NewServer(gateway Gateway, info Info) *sdk.Server {
 	return server
 }
 
-func mutationNote(installed func() bool) string {
-	if installed != nil && installed() {
+func mutationNote(installed bool) string {
+	if installed {
 		return "written; sing-box reloads within ~1s"
 	}
 	return "saved; twarp is not installed yet, sudo twarp install will apply it"

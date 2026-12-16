@@ -473,7 +473,29 @@ func (runner *rejectCandidateRunner) Run(_ context.Context, name string, args ..
 	return nil, errors.New("unexpected service call")
 }
 
-func TestRunApplyDoesNotCreateFilesInHome(t *testing.T) {
+func TestSelectiveApplyRefusesForeignRouteBeforeWrite(t *testing.T) {
+	fixture := newCLIRenderFixture(t, 0)
+	path := filepath.Join(fixture.home, "twarp.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fs := &cliFakeFS{stats: map[string]error{launchd.GeoPlistPath: os.ErrNotExist}}
+	fixture.deps.FS = fs
+	fixture.deps.Runner = &sysexec.Fake{Expect: []sysexec.ExpectedCall{
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"print", sysexec.SystemTarget()}}, Response: sysexec.Response{Output: []byte("state = running")}},
+		{Call: sysexec.Call{Name: "netstat", Args: []string{"-rn"}}, Response: sysexec.Response{Output: []byte("Internet:\ndefault link#2 UGSc utun2\n100.127/16 link#2 UGSc utun2\nInternet6:\ndefault link#2 UGSc utun2\n")}},
+		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"-a"}}, Response: sysexec.Response{Output: []byte("utun2: flags=8051\n inet 192.0.2.2\n")}},
+	}}
+	if _, msg, code := runCLIForTest([]string{"apply"}, fixture.deps); code == 0 || !strings.Contains(msg, "100.127.0.0/16 on utun2") || len(fs.writes) != 0 {
+		t.Fatalf("conflicting apply: %d %s writes %v", code, msg, fs.writes)
+	}
+}
+
+func TestRunApplyOnlyCreatesUserLockInHome(t *testing.T) {
 	fixture := newCLIRenderFixture(t, 0)
 	before := treeNames(t, fixture.home)
 	runnerFake := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
@@ -487,6 +509,14 @@ func TestRunApplyDoesNotCreateFilesInHome(t *testing.T) {
 	_, stderr, code := runCLIForTest([]string{"apply"}, fixture.deps)
 	if code != 0 {
 		t.Fatalf("apply = %d, stderr = %q", code, stderr)
+	}
+	lock := filepath.Join(fixture.home, "gateway-ips.lock")
+	info, err := os.Stat(lock)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("user lock: %v %v", info, err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
 	}
 	after := treeNames(t, fixture.home)
 	if !reflect.DeepEqual(after, before) {

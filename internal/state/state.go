@@ -69,6 +69,10 @@ type Options struct {
 	AuditFile     string
 	AllowedRanges []netip.Prefix
 	GatewaySocks  netip.Addr
+	// ResolveSocks is only needed for adds: a DNS outage must not prevent removal.
+	ResolveSocks func(context.Context) (netip.Addr, error)
+	// BeforeAdd validates the whole candidate while the writer owns the lock.
+	BeforeAdd func(context.Context, []netip.Prefix, netip.Addr) error
 	// OnChange runs after the state is atomically replaced. If it fails, Add or
 	// Remove returns its error, but the new state remains persisted.
 	OnChange   func([]netip.Prefix) error
@@ -96,9 +100,15 @@ func New(opts Options) *Store {
 
 // Add validates and persists a prefix, or reports why no change was needed.
 func (s *Store) Add(ctx context.Context, actor, input, comment string, force bool) (AddResult, error) {
+	socks := s.opts.GatewaySocks
 	prefix, warnings, err := Normalize(input)
 	if err == nil {
-		err = validatePrefix(prefix, s.opts.AllowedRanges, s.opts.GatewaySocks, force)
+		if s.opts.ResolveSocks != nil {
+			socks, err = s.opts.ResolveSocks(ctx)
+		}
+		if err == nil {
+			err = validatePrefix(prefix, s.opts.AllowedRanges, socks, force)
+		}
 	}
 	if err != nil {
 		// Refused attempts are the most useful trace of what an agent tried to do.
@@ -140,6 +150,11 @@ func (s *Store) Add(ctx context.Context, actor, input, comment string, force boo
 		CIDR: prefix, Comment: comment, AddedBy: actor, AddedAt: s.now(),
 	})
 	sortEntries(state.CIDRs)
+	if s.opts.BeforeAdd != nil {
+		if err := s.opts.BeforeAdd(ctx, state.prefixes(), socks); err != nil {
+			return AddResult{}, errors.Join(err, s.appendAudit(actor, "add", input, "rejected: "+err.Error(), prefix))
+		}
+	}
 	if err := s.write(state); err != nil {
 		return AddResult{}, err
 	}
