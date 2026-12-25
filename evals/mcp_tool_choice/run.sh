@@ -53,44 +53,31 @@ trap 'rm -R -- "$WORK"' EXIT
 TWARP_BIN="$WORK/twarp"
 CASE_ROWS="$WORK/cases.tsv"
 RESULTS_FILE="$WORK/results.jsonl"
-agent_source=""
-if [[ $DRY_RUN == false ]]; then
-  agent_source="$(omp config path)"
-fi
 agent_dir="$WORK/agent"
 mkdir -m 700 "$agent_dir"
-for models_name in models.yml models.yaml; do
-  if [[ -n $agent_source && -f "$agent_source/$models_name" ]]; then
-    if [[ -z ${AGENT_LB_API_KEY:-} ]]; then
-      echo "eval: set AGENT_LB_API_KEY for the isolated agent-lb model" >&2
-      exit 1
-    fi
-    if ! command -v bun >/dev/null 2>&1; then
-      echo "eval: bun is required to isolate the model configuration" >&2
-      exit 1
-    fi
-    (umask 077; bun -e '
-      const config = Bun.YAML.parse(await Bun.file(process.argv[1]).text());
-      const provider = config?.providers?.["agent-lb"];
-      if (!provider) throw new Error("agent-lb model provider is not configured");
-      const model = provider.models.find(item => item.id === "gpt-6.2-sol");
-      if (!model) throw new Error("agent-lb/gpt-6.2-sol is not configured");
-      function checkURL(value) {
-        const url = new URL(value);
-        const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-        if (url.username || url.password || url.search || url.hash || !(url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
-          throw new Error("model baseUrl must be HTTPS or loopback HTTP, without credentials or query parameters");
-        }
-      }
-      if (provider.baseUrl) checkURL(provider.baseUrl);
-      checkURL(model.baseUrl || provider.baseUrl);
-      const {id, name, api, baseUrl, contextWindow, maxTokens, reasoning, input, cost} = model;
-      const models = [{id, name, api, baseUrl, contextWindow, maxTokens, reasoning, input, cost}];
-      process.stdout.write(JSON.stringify({providers: {"agent-lb": {baseUrl: provider.baseUrl, api: provider.api, apiKey: "AGENT_LB_API_KEY", models}}}));
-    ' "$agent_source/$models_name" >"$agent_dir/$models_name")
-    break
-  fi
-done
+if [[ $DRY_RUN == false ]]; then
+  # Export only this native model's public metadata, never profile config or auth.
+  (umask 077; omp models openai-codex --json --no-extensions | python3 -c '
+import json
+import sys
+
+catalog = json.load(sys.stdin)
+model = next((item for item in catalog["models"]
+              if item.get("provider") == "openai-codex"
+              and item.get("kind") == "chat"
+              and item.get("id") == "gpt-6.2-sol"), None)
+if model is None:
+    raise SystemExit("eval: openai-codex/gpt-6.2-sol is not in the native omp catalog")
+fields = ("id", "name", "contextWindow", "maxTokens", "reasoning", "input", "cost")
+metadata = {field: model[field] for field in fields}
+json.dump({"providers": {"openai-codex": {
+    "api": "openai-codex-responses",
+    "baseUrl": "https://chatgpt.com/backend-api",
+    "apiKey": "TWARP_EVAL_CODEX_TOKEN",
+    "models": [metadata],
+}}}, sys.stdout)
+' >"$agent_dir/models.yml")
+fi
 eval_home="$WORK/eval-home"
 mkdir -m 700 "$eval_home"
 completion_runtime="${OMP_COMPLETION_RUNTIME:-$HOME/.local/share/omp-completion-runtime}"
@@ -278,8 +265,8 @@ PY
 
   omp_cmd=(
     omp -p "$prompt"
-    --model agent-lb/gpt-6.2-sol
-    --no-session --no-tools --no-skills --no-rules --no-context-files
+    --model openai-codex/gpt-6.2-sol
+    --no-session --tools "" --no-skills --no-rules --no-context-files
     --trusted-extension "$SCRIPT_DIR/restrict-tools.ts"
     --config "$isolation_config"
     --system-prompt "Use the available twarp tools to respond to the user."
@@ -297,12 +284,21 @@ PY
     continue
   fi
 
+  # Resolve through the real profile so OAuth refresh stays in its native store.
+  # Only the access token reaches the isolated process; no refresh tokens are copied.
+  eval_codex_token="$(omp token openai-codex --raw)"
+  if [[ -z $eval_codex_token ]]; then
+    echo "eval: no native openai-codex access token; run omp login first" >&2
+    exit 1
+  fi
+
   # Never pass the remaining case rows on stdin or expose the repository.
-  if (cd "$case_dir" && unset CLAUDE_CONFIG_DIR PI_CONFIG_FILES XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME OMP_AUTH_BROKER_SNAPSHOT_CACHE OMP_AUTH_BROKER_URL OMP_AUTH_BROKER_TOKEN && HOME="$eval_home" OMP_COMPLETION_RUNTIME="$completion_runtime" PI_CONFIG_DIR=.omp-eval PI_CODING_AGENT_DIR="$agent_dir" OMP_PROFILE=default PI_PROFILE=default OMP_MCP_REQUIRE_READY=1 run_with_timeout "${omp_cmd[@]}" </dev/null >"$stdout_file" 2>"$stderr_file"); then
+  if (cd "$case_dir" && unset CLAUDE_CONFIG_DIR PI_CONFIG_FILES XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME OMP_AUTH_BROKER_SNAPSHOT_CACHE OMP_AUTH_BROKER_URL OMP_AUTH_BROKER_TOKEN && HOME="$eval_home" OMP_COMPLETION_RUNTIME="$completion_runtime" PI_CONFIG_DIR=.omp-eval PI_CODING_AGENT_DIR="$agent_dir" OMP_PROFILE=default PI_PROFILE=default OMP_MCP_REQUIRE_READY=1 TWARP_EVAL_CODEX_TOKEN="$eval_codex_token" run_with_timeout "${omp_cmd[@]}" </dev/null >"$stdout_file" 2>"$stderr_file"); then
     omp_status=0
   else
     omp_status=$?
   fi
+  unset eval_codex_token
 
   IFS=$'\t' read -r state_matches got_json < <(compare_state "$home/gateway-ips.json" "$expected_json")
   case_pass=true

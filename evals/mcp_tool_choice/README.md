@@ -22,7 +22,11 @@ Validate the cases, isolated setup, and generated omp commands without calling a
 ./evals/mcp_tool_choice/run.sh --dry-run
 ```
 
-Each case gets fresh `TWARP_HOME` and `TWARP_OUT` directories. The runner builds `twarp` and loads the case's initial CIDRs through the CLI. It isolates omp discovery in a private temporary agent directory, disables foreign discovery and memory, and uses `agent-lb/gpt-6.2-sol`. Set `AGENT_LB_API_KEY` in the environment and configure the agent-lb provider in the active omp profile; bun is required to isolate its model metadata. Credentials, commands, and other provider configurations are not copied. An explicitly trusted extension restricts calls to `gateway_ip_add`, `gateway_ip_remove`, and `gateway_ip_list`; all other tools are blocked. The agent runs in the case directory with stdin closed and no repository context.
+Each case gets fresh `TWARP_HOME` and `TWARP_OUT` directories. The runner builds `twarp` and loads the case's initial CIDRs through the CLI. It isolates omp discovery in a private temporary agent directory, disables foreign discovery and memory, and uses `openai-codex/gpt-6.2-sol` at the native ChatGPT endpoint.
+
+Log in to `openai-codex` with `omp login` in the active omp profile before a live run. The runner selects only this model's public metadata from `omp models openai-codex --json --no-extensions`. Before each case, `omp token openai-codex --raw` resolves a current access token through that profile's native auth store. Only this token is passed to the isolated process; refresh tokens, unrelated credentials, profile commands, and provider endpoint overrides are not copied. Dry runs need neither omp nor login.
+
+An explicitly trusted extension restricts calls to `gateway_ip_add`, `gateway_ip_remove`, and `gateway_ip_list`; all other tools are blocked. The agent runs in the case directory with stdin closed and no repository context.
 
 ## Pass criteria and reports
 
