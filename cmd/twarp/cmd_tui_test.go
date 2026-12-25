@@ -258,11 +258,14 @@ func TestTUISeparatesNamedVPNConnectionCountsAndImportErrors(t *testing.T) {
 func TestTUINetCheckShowsEgress(t *testing.T) {
 	backend := dashboardBackend()
 	backend.netStatus = backend.status
-	backend.netStatus.Checks = append(backend.netStatus.Checks, app.Check{Level: app.LevelOK, Name: "egress", Detail: "egress via vpn 203.0.113.9"})
+	backend.netStatus.Checks = append(backend.netStatus.Checks,
+		app.Check{Level: app.LevelOK, Name: "egress", Detail: "egress via vpn 203.0.113.9"},
+		app.Check{Level: app.LevelOK, Name: "DNS over SOCKS", Detail: "100.64.0.53:53 replied NOERROR in 7ms"},
+	)
 	backend.netStatus.EgressIP = "203.0.113.9"
 	model := initModel(t, backend)
 	model = send(t, model, key("n"))
-	if view := plainView(model); !strings.Contains(view, "egress 203.0.113.9   OK") || strings.Contains(view, "checking egress") {
+	if view := plainView(model); !strings.Contains(view, "egress 203.0.113.9   OK") || strings.Contains(view, "checking network") || !strings.Contains(view, "NOERROR in 7ms") {
 		t.Fatalf("view = %q, want egress result without the progress message", view)
 	}
 	// The periodic refresh skips the network probe: it keeps refreshing the
@@ -270,12 +273,30 @@ func TestTUINetCheckShowsEgress(t *testing.T) {
 	backend.status.TunnelActive = false
 	model = send(t, model, statusTickMsg{})
 	view := plainView(model)
-	if !strings.Contains(view, "egress 203.0.113.9") || !strings.Contains(view, "● Up, not routing") {
+	if !strings.Contains(view, "egress 203.0.113.9") || !strings.Contains(view, "● Up, not routing") || !strings.Contains(view, "NOERROR in 7ms") {
 		t.Fatalf("view after tick = %q, want fresh status and kept egress", view)
 	}
 	model = send(t, model, key("R"))
-	if view := plainView(model); !strings.Contains(view, "egress not checked [n]") {
+	if view := plainView(model); !strings.Contains(view, "egress not checked [n]") || strings.Contains(view, "NOERROR in 7ms") {
 		t.Fatalf("view after refresh = %q, want egress cleared", view)
+	}
+}
+
+func TestTUIGatewayOnlyKeepsDNSFailureUntilNextProbe(t *testing.T) {
+	backend := dashboardBackend()
+	backend.routes.GatewayOnly = true
+	backend.netStatus = backend.status
+	backend.netStatus.Checks = []app.Check{{Level: app.LevelFail, Name: "DNS over SOCKS", Detail: "SERVFAIL"}}
+	model := send(t, initModel(t, backend), key("n"))
+	for _, current := range []tuiModel{model, send(t, model, statusTickMsg{})} {
+		if view := plainView(current); strings.Count(view, "FAIL DNS over SOCKS: SERVFAIL") != 1 {
+			t.Fatalf("want DNS failure without primary egress, got %q", view)
+		}
+	}
+	backend.netStatus.Checks = []app.Check{{Level: app.LevelFail, Name: "gateway", Detail: "CONNECT failed"}}
+	model = send(t, model, key("n"))
+	if view := plainView(model); strings.Contains(view, "SERVFAIL") || !strings.Contains(view, "CONNECT failed") {
+		t.Fatalf("new network failure must replace the old one: %q", view)
 	}
 }
 

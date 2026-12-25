@@ -3,14 +3,17 @@ package socksprobe
 import (
 	"io"
 	"net"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // FakeServer is a minimal SOCKS5 server for tests: it answers the method
 // negotiation, checks credentials when Creds is set and replies to one
-// CONNECT with ConnectReply (0 is success).
+// CONNECT with ConnectReply (0 is success), then answers one DNS query.
 type FakeServer struct {
 	Creds        *Credentials
 	ConnectReply byte
+	DNSReply     func(*dnsmessage.Message) // optionally modify the default NOERROR response
 }
 
 // Dial returns the client end of a pipe served by f.
@@ -62,7 +65,19 @@ func (f FakeServer) Serve(conn net.Conn) {
 	if _, err := io.ReadFull(conn, make([]byte, size+2)); err != nil {
 		return
 	}
-	_, _ = conn.Write([]byte{version5, f.ConnectReply, 0, atypIPv4, 0, 0, 0, 0, 0, 0})
+	if _, err := conn.Write([]byte{version5, f.ConnectReply, 0, atypIPv4, 0, 0, 0, 0, 0, 0}); err != nil || f.ConnectReply != repSuccess {
+		return
+	}
+	wire, err := readDNSFrame(conn)
+	var msg dnsmessage.Message
+	if err != nil || msg.Unpack(wire) != nil {
+		return
+	}
+	msg.Response = true
+	if f.DNSReply != nil {
+		f.DNSReply(&msg)
+	}
+	_ = writeDNSFrame(conn, &msg)
 }
 
 func (f FakeServer) checkCredentials(conn net.Conn) bool {

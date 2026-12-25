@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
 	"github.com/tiptop32/twarp/internal/launchd"
@@ -316,11 +318,29 @@ func TestCheckGatewayRunsSOCKSHandshake(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			status := runCheckGateway(t, tt.dial, tt.creds, tt.network)
 			check := gatewayCheck(t, status)
+			if !tt.network && len(status.Checks) != 1 {
+				t.Fatalf("unexpected network probe during plain status: %+v", status.Checks)
+			}
 			if check.Level != tt.level || !strings.Contains(check.Detail, tt.detail) || status.GatewayReachable != tt.reachable {
 				t.Fatalf("gateway = (%s, %q, reachable %v), want (%s, %q, %v)", check.Level, check.Detail, status.GatewayReachable, tt.level, tt.detail, tt.reachable)
 			}
 		})
 	}
+}
+
+func TestCheckGatewayAcceptsNegativeRootReplyWithoutDomains(t *testing.T) {
+	server := socksprobe.FakeServer{DNSReply: func(msg *dnsmessage.Message) {
+		if len(msg.Questions) == 1 && msg.Questions[0].Name.String() == "." {
+			msg.RCode = dnsmessage.RCodeNameError
+		}
+	}}
+	status := runCheckGateway(t, server.Dial, nil, true)
+	for _, check := range status.Checks {
+		if check.Name == "DNS over SOCKS" && check.Level == LevelOK && strings.Contains(check.Detail, "replied NXDOMAIN in ") {
+			return
+		}
+	}
+	t.Fatalf("want negative DNS reply with latency, got %+v", status.Checks)
 }
 
 // 2026-10-16: twarp.yaml pointed at .173 while sing-box ran on .105 for a

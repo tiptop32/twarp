@@ -52,7 +52,7 @@ type Check struct {
 // StatusOptions selects optional, slower checks.
 type StatusOptions struct {
 	// Network also compares the public egress address with the primary VPN server
-	// and sends one CONNECT through the gateway to gateway.dns.
+	// and queries gateway.dns over TCP through the SOCKS gateway.
 	Network bool
 }
 
@@ -290,10 +290,8 @@ func checkLive(status *Status, live liveState) {
 // address when known, else gateway.socks) and runs the SOCKS5 handshake, so
 // an unrelated service on the port does not pass. A gateway.socks literal
 // that differs from the live address is a warning, not OK: the running
-// config is out of date. With network it also CONNECTs through the gateway
-// to gateway.dns:53: a gateway that is up while its own upstream (the VPN on
-// the proxy host) is down answers "network unreachable". The periodic probe
-// stays at the handshake: the gateway logs every CONNECT.
+// config is out of date. Only a manual network check queries gateway.dns:
+// the gateway logs every CONNECT.
 func (s *Service) checkGateway(ctx context.Context, status *Status, cfg config.Config, live liveState, creds *socksprobe.Credentials, network bool) {
 	status.GatewaySocks = cfg.Gateway.Socks
 	address := cfg.Gateway.Socks
@@ -343,6 +341,17 @@ func (s *Service) checkGateway(ctx context.Context, status *Status, cfg config.C
 	switch err := socksprobe.Connect(connectCtx, connection, target); {
 	case err == nil:
 		status.add(okLevel, "gateway", fmt.Sprintf("%s; connects to %s", reachable, target))
+		domain := "."
+		if len(cfg.Gateway.Domains) != 0 {
+			domain = cfg.Gateway.Domains[0] + "."
+		}
+		start := time.Now()
+		code, err := socksprobe.QuerySOA(connectCtx, connection, domain)
+		if err != nil {
+			status.add(LevelFail, "DNS over SOCKS", fmt.Sprintf("%s: %v; check gateway.dns and the gateway VPN", target, err))
+			return
+		}
+		status.add(LevelOK, "DNS over SOCKS", fmt.Sprintf("%s replied %s in %s", target, code, time.Since(start).Round(time.Microsecond)))
 	case errors.Is(err, socksprobe.ErrUpstreamDown):
 		status.add(LevelFail, "gateway", address+": upstream VPN is down")
 	default:

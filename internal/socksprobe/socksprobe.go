@@ -1,6 +1,5 @@
-// Package socksprobe checks a SOCKS5 server without proxying traffic: the
-// method negotiation, optional username/password auth (RFC 1929) and, on
-// request, one CONNECT.
+// Package socksprobe checks SOCKS5 negotiation, optional authentication
+// and, on request, a DNS exchange through the gateway.
 package socksprobe
 
 import (

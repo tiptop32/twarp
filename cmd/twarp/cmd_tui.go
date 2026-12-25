@@ -178,8 +178,7 @@ type (
 	statusTickMsg struct{}
 )
 
-// egressResult is the last manual network check. Periodic status refreshes
-// skip that probe, so the result is kept apart from status.
+// Periodic refreshes skip the manual DNS and egress checks.
 type egressResult struct {
 	check app.Check
 	ip    string
@@ -200,6 +199,7 @@ type tuiModel struct {
 	statusLoading bool
 	statusQueued  bool
 	egress        *egressResult
+	dnsProbe      app.Check
 	// stopPending records what the start/stop prompt offered, so a status
 	// refresh while it is open cannot flip the action.
 	stopPending bool
@@ -369,8 +369,8 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.status, m.statusLoaded, m.statusLoading = msg.status, true, false
 		if msg.network {
-			m.egress = egressFrom(msg.status)
-			m.message = "" // the egress row now shows the result
+			m.egress, m.dnsProbe = networkResults(msg.status)
+			m.message = ""
 		}
 		return m, nil
 	case routesMsg:
@@ -404,8 +404,8 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text = fmt.Sprintf("%s: %v", msg.action, msg.err)
 		}
 		m.setMessage(lastLine(text), msg.err != nil)
-		// start and stop move the default route: an earlier egress result is stale.
-		m.egress = nil
+		// A route change invalidates both manual checks.
+		m.egress, m.dnsProbe = nil, app.Check{}
 		if m.statusLoading {
 			m.statusQueued = true
 			return m, tea.Batch(m.loadRoutes(), m.loadConnections())
@@ -445,13 +445,18 @@ func (m *tuiModel) setMessage(text string, isErr bool) {
 	m.message, m.messageErr = text, isErr
 }
 
-func egressFrom(status app.Status) *egressResult {
+func networkResults(status app.Status) (*egressResult, app.Check) {
+	var egress *egressResult
+	var dns app.Check
 	for _, check := range status.Checks {
-		if check.Name == "egress" {
-			return &egressResult{check: check, ip: status.EgressIP}
+		switch check.Name {
+		case "egress":
+			egress = &egressResult{check: check, ip: status.EgressIP}
+		case "DNS over SOCKS":
+			dns = check
 		}
 	}
-	return nil
+	return egress, dns
 }
 
 func (m tuiModel) updateBrowse(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -482,7 +487,7 @@ func (m tuiModel) updateBrowse(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.statusLoading = true
-		m.setMessage("checking egress…", false)
+		m.setMessage("checking network…", false)
 		return m, m.loadStatus(true)
 	case "R", "ctrl+r":
 		cmds := []tea.Cmd{m.loadRoutes(), m.loadConnections(), m.loadEntries()}
@@ -490,7 +495,7 @@ func (m tuiModel) updateBrowse(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusLoading = true
 			cmds = append(cmds, m.loadStatus(false))
 		}
-		m.egress = nil
+		m.egress, m.dnsProbe = nil, app.Check{}
 		return m, tea.Batch(cmds...)
 	case "s":
 		// Start or stop depends on the tunnel state, so wait for the first status.
@@ -806,14 +811,17 @@ func (m tuiModel) viewTraffic() string {
 	for index, tunnel := range m.routes.Tunnels {
 		lines = append(lines, fmt.Sprintf("%d: %s   %s", index+1, conns(tunnel.Tag), tunnel.Tag))
 	}
-	checks := m.status.Checks
-	if m.egress != nil {
-		checks = append(checks[:len(checks):len(checks)], m.egress.check)
+	if dns := m.dnsProbe; dns.Name != "" {
+		lines = append(lines, levelStyle(dns.Level).Render(string(dns.Level)+" "+dns.Name+": "+dns.Detail))
 	}
-	for _, check := range checks {
-		if check.Level != app.LevelOK {
+	for _, check := range m.status.Checks {
+		if check.Level != app.LevelOK && check.Name != "DNS over SOCKS" && check.Name != "egress" {
 			lines = append(lines, levelStyle(check.Level).Render("! "+check.Name+": "+check.Detail))
 		}
+	}
+	if m.egress != nil && m.egress.check.Level != app.LevelOK {
+		check := m.egress.check
+		lines = append(lines, levelStyle(check.Level).Render("! "+check.Name+": "+check.Detail))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -930,7 +938,7 @@ func viewHelp() string {
 		{"r", "route rules in sing-box order"},
 		{"l", "sing-box log, follows new lines"},
 		{"c", "active connections by outbound"},
-		{"n", "check public egress IP against primary VPN server (ifconfig.me)"},
+		{"n", "check DNS over SOCKS and primary VPN egress (ifconfig.me) when enabled"},
 		{"R", "refresh everything"},
 		{"s", "start or stop the tunnel"},
 		{"a", "apply twarp.yaml and secrets.yaml"},

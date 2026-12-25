@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/tiptop32/twarp/internal/config"
 	"github.com/tiptop32/twarp/internal/ipc"
 	"github.com/tiptop32/twarp/internal/launchd"
@@ -281,6 +283,27 @@ func TestRunStatusNetComparesEgressWithVPNServer(t *testing.T) {
 				t.Fatalf("status --net = (%d, %q), want %q", code, stdout, test.want)
 			}
 		})
+	}
+}
+
+func TestRunStatusNetSeparatesDNSFailureFromSOCKSSuccess(t *testing.T) {
+	fixture := newStatusFixture(t, http.StatusOK)
+	fixture.deps.LookupIP = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.9")}, nil
+	}
+	server := socksprobe.FakeServer{DNSReply: func(msg *dnsmessage.Message) {
+		msg.RCode = dnsmessage.RCodeRefused
+		want := dnsmessage.Question{Name: dnsmessage.MustNewName("intra.example."), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET}
+		if len(msg.Questions) == 1 && msg.Questions[0] == want {
+			msg.RCode = dnsmessage.RCodeServerFailure
+		}
+	}}
+	fixture.deps.Dial = func(context.Context, string, string) (net.Conn, error) {
+		return server.Dial(), nil
+	}
+	out, _, code := runCLIForTest([]string{"status", "--net"}, fixture.deps)
+	if code != 1 || !strings.Contains(out, "OK   gateway:") || !strings.Contains(out, "FAIL DNS over SOCKS: 100.64.0.53:53: DNS server returned SERVFAIL") {
+		t.Fatalf("status --net = (%d, %q), want successful CONNECT but failed DNS", code, out)
 	}
 }
 

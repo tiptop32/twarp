@@ -13,7 +13,7 @@ import (
 func runStatus(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	flags := flag.NewFlagSet("twarp status", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	checkNetwork := flags.Bool("net", false, "compare public egress with the primary VPN server and check the gateway path")
+	checkNetwork := flags.Bool("net", false, "query gateway.dns over TCP through SOCKS and compare public egress with the primary VPN server when enabled")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
